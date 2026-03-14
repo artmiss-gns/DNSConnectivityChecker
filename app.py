@@ -2,19 +2,26 @@ import streamlit as st
 import pandas as pd
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import time
+import logging
+import io
+import queue
+import threading
+from contextlib import redirect_stderr
 
-# Import your existing functions (or copy them here)
+# Import your existing functions
 from dns_connectivity_checker import (
-    read_list, test_dns_server, REQUESTS_AVAILABLE
+    test_dns_server, REQUESTS_AVAILABLE
 )
 
+# Set up page config
 st.set_page_config(page_title="DNS Connectivity Checker", layout="wide")
 st.title("🌐 DNS Connectivity Checker")
 
-# Sidebar inputs (same as before)
+# Sidebar inputs
 with st.sidebar:
     st.header("Configuration")
     
+    # DNS servers input
     dns_input_method = st.radio("DNS Servers", ["Upload file", "Paste list"])
     dns_servers = []
     if dns_input_method == "Upload file":
@@ -27,6 +34,7 @@ with st.sidebar:
         if dns_text:
             dns_servers = [line.strip() for line in dns_text.splitlines() if line.strip()]
     
+    # Domains input
     domain_input_method = st.radio("Domains", ["Upload file", "Paste list"])
     domains = []
     if domain_input_method == "Upload file":
@@ -39,6 +47,7 @@ with st.sidebar:
         if domain_text:
             domains = [line.strip() for line in domain_text.splitlines() if line.strip()]
     
+    # Test parameters
     mode = st.selectbox("Test mode", ["connect", "http", "dns"])
     if mode == "http" and not REQUESTS_AVAILABLE:
         st.warning("Requests library not installed. Falling back to TCP connect.")
@@ -48,13 +57,46 @@ with st.sidebar:
     timeout = st.slider("Timeout (seconds)", 1, 10, 5)
     max_threads = st.slider("Parallel DNS servers", 1, 20, 10)
     
+    # Verbose logging option
+    verbose = st.checkbox("Verbose logging (show debug logs)")
+    
     run_button = st.button("🚀 Run Tests", type="primary")
+
+# Helper to capture logs
+class LogCapture:
+    def __init__(self):
+        self.logs = []
+        self.handler = logging.Handler()
+        self.handler.emit = self.emit
+        self.formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s', datefmt='%H:%M:%S')
+        self.handler.setFormatter(self.formatter)
+
+    def emit(self, record):
+        self.logs.append(self.handler.format(record))
+
+    def start(self):
+        logging.getLogger().addHandler(self.handler)
+        if not verbose:
+            # If not verbose, set level to WARNING to avoid clutter, but still capture errors
+            logging.getLogger().setLevel(logging.WARNING)
+        else:
+            logging.getLogger().setLevel(logging.DEBUG)
+
+    def stop(self):
+        logging.getLogger().removeHandler(self.handler)
+
+    def get_logs(self):
+        return "\n".join(self.logs)
 
 # Main area
 if run_button:
     if not dns_servers or not domains:
         st.error("Please provide both DNS servers and domains.")
     else:
+        # Set up log capture
+        log_capture = LogCapture()
+        log_capture.start()
+        
         st.info(f"Testing {len(dns_servers)} DNS servers against {len(domains)} domains...")
         progress_bar = st.progress(0)
         status_text = st.empty()
@@ -82,6 +124,14 @@ if run_button:
         elapsed = time.time() - start_time
         st.success(f"Tests completed in {elapsed:.2f} seconds")
         
+        # Stop log capture
+        log_capture.stop()
+        
+        # Show logs if verbose or if there were warnings/errors
+        if verbose or log_capture.logs:
+            with st.expander("📋 Debug Logs", expanded=verbose):
+                st.code(log_capture.get_logs(), language="text")
+        
         # Build dataframe
         data = []
         for dns in dns_servers:
@@ -93,7 +143,7 @@ if run_button:
         
         df = pd.DataFrame(data)
         
-        # Styling function with fixed text color
+        # Styling function
         def color_status(val):
             if "✅" in val:
                 return "background-color: #c8e6c9; color: black;"
