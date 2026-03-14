@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """
-DNS + Website Connectivity Checker
+DNS + Website Connectivity Checker (with DoH support)
 Tests whether target websites are reachable when using specific DNS servers.
+Supports both plain DNS (IP addresses) and DNS-over-HTTPS (URLs).
 """
 
 import dns.resolver
+import dns.message
+import dns.query
+import dns.rdatatype
 import socket
 import argparse
 import sys
@@ -28,17 +32,47 @@ def read_list(file_path):
         sys.exit(1)
 
 def check_dns(dns_server, domain, timeout=5):
-    """Resolve domain using specific DNS server. Returns (success, ips or error)."""
-    resolver = dns.resolver.Resolver(configure=False)
-    resolver.nameservers = [dns_server]
-    resolver.timeout = timeout
-    resolver.lifetime = timeout
-    try:
-        answers = resolver.resolve(domain, 'A')
-        ips = [str(r) for r in answers]
-        return True, ips
-    except Exception as e:
-        return False, str(e)
+    """
+    Resolve domain using the specified DNS server.
+    dns_server can be:
+      - IP address string (plain DNS)
+      - URL starting with http:// or https:// (DNS-over-HTTPS)
+    Returns (success, ips or error).
+    """
+    # Determine if it's a DoH URL
+    if dns_server.startswith(('http://', 'https://')):
+        # DNS-over-HTTPS
+        if not REQUESTS_AVAILABLE:
+            return False, "DoH requires 'requests' library (pip install requests)"
+        try:
+            # Create a DNS query for A records
+            q = dns.message.make_query(domain, dns.rdatatype.A)
+            # Send via HTTPS POST
+            response = dns.query.https(q, dns_server, timeout=timeout)
+            # Extract IP addresses from answer
+            ips = []
+            for answer in response.answer:
+                for item in answer.items:
+                    if item.rdtype == dns.rdatatype.A:
+                        ips.append(str(item))
+            if ips:
+                return True, ips
+            else:
+                return False, "No A records in response"
+        except Exception as e:
+            return False, f"DoH query failed: {e}"
+    else:
+        # Plain DNS
+        resolver = dns.resolver.Resolver(configure=False)
+        resolver.nameservers = [dns_server]
+        resolver.timeout = timeout
+        resolver.lifetime = timeout
+        try:
+            answers = resolver.resolve(domain, 'A')
+            ips = [str(r) for r in answers]
+            return True, ips
+        except Exception as e:
+            return False, str(e)
 
 def check_tcp_connect(ip, port, timeout=5):
     """Test TCP connection to ip:port, return True if successful."""
@@ -119,8 +153,8 @@ def test_dns_server(dns_server, domains, test_mode='connect', ports=None, timeou
     return dns_server, results
 
 def main():
-    parser = argparse.ArgumentParser(description="Check DNS servers and website connectivity.")
-    parser.add_argument('dns_file', help='File with DNS server IPs (one per line)')
+    parser = argparse.ArgumentParser(description="Check DNS servers and website connectivity (supports DoH).")
+    parser.add_argument('dns_file', help='File with DNS server IPs or DoH URLs (one per line)')
     parser.add_argument('domain_file', help='File with domain names (one per line)')
     parser.add_argument('-m', '--mode', choices=['dns', 'connect', 'http'], default='connect',
                         help="Test mode: 'dns' (only resolution), 'connect' (TCP connect), 'http' (HTTP GET). Default: connect")
@@ -189,8 +223,6 @@ def main():
         for dom in domains:
             ok, details = results[dns][dom]
             status = "OK" if ok else "FAIL"
-            # Truncate details for display
-            short_details = details[:30] + "..." if len(details) > 30 else details
             row += f"{status:<{col_width}} | "
         print(row.rstrip(' |'))
 
