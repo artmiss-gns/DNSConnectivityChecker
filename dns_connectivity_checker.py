@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """
-DNS + Website Connectivity Checker (with DoH support and logging)
-Tests whether target websites are reachable when using specific DNS servers.
-Supports both plain DNS (IP addresses) and DNS-over-HTTPS (URLs).
+DNS + Website Connectivity Checker (with inline CIDR expansion)
+Supports plain DNS (IPs), DoH (URLs), and CIDR ranges directly in the DNS file.
 """
 
 import dns.resolver
@@ -13,6 +12,7 @@ import socket
 import argparse
 import sys
 import logging
+import ipaddress
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 
@@ -24,7 +24,6 @@ except ImportError:
     REQUESTS_AVAILABLE = False
 
 def setup_logging(verbose=False):
-    """Configure logging to stderr."""
     level = logging.DEBUG if verbose else logging.INFO
     logging.basicConfig(
         level=level,
@@ -32,38 +31,64 @@ def setup_logging(verbose=False):
         datefmt='%H:%M:%S'
     )
 
-def read_list(file_path):
-    """Read a file, return non-empty lines stripped of whitespace."""
+def expand_cidr(cidr):
+    """
+    Generator that yields individual IP addresses from a CIDR range.
+    Excludes network and broadcast addresses.
+    """
+    try:
+        network = ipaddress.ip_network(cidr, strict=False)
+        # hosts() already excludes network and broadcast
+        for ip in network.hosts():
+            yield str(ip)
+    except Exception as e:
+        logging.error(f"Invalid CIDR '{cidr}': {e}")
+        # yield nothing, but we could also raise
+
+def read_dns_servers(file_path):
+    """
+    Read DNS servers from a file. Each line can be:
+      - IP address (e.g., 8.8.8.8)
+      - DoH URL (e.g., https://dns.google/dns-query)
+      - CIDR range (e.g., 192.168.1.0/28)
+    Returns a generator that yields individual server entries (IPs or URLs).
+    """
     try:
         with open(file_path, 'r') as f:
-            return [line.strip() for line in f if line.strip()]
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                # Check if it looks like a CIDR range (contains '/')
+                if '/' in line:
+                    # Try to parse as CIDR; if successful, expand
+                    try:
+                        # Quick validation: see if it's a valid network
+                        ipaddress.ip_network(line, strict=False)
+                        # If valid, yield each IP from the range
+                        yield from expand_cidr(line)
+                        continue
+                    except ValueError:
+                        # Not a valid CIDR, treat as normal string (maybe a URL with path?)
+                        pass
+                # Not a CIDR, yield as is
+                yield line
     except Exception as e:
         logging.error(f"Error reading {file_path}: {e}")
         sys.exit(1)
 
 def check_dns(dns_server, domain, timeout=5):
-    """
-    Resolve domain using the specified DNS server.
-    dns_server can be:
-      - IP address string (plain DNS)
-      - URL starting with http:// or https:// (DNS-over-HTTPS)
-    Returns (success, ips or error).
-    """
+    """Resolve domain using the specified DNS server (IP or DoH URL)."""
     logging.debug(f"DNS lookup: {domain} via {dns_server}")
     
-    # Determine if it's a DoH URL
     if dns_server.startswith(('http://', 'https://')):
         # DNS-over-HTTPS
         if not REQUESTS_AVAILABLE:
-            logging.error("DoH requires 'requests' library (pip install requests)")
             return False, "DoH requires 'requests' library"
         try:
-            # Create a DNS query for A records
             q = dns.message.make_query(domain, dns.rdatatype.A)
             logging.debug(f"Sending DoH query to {dns_server}")
-            # Send via HTTPS POST
             response = dns.query.https(q, dns_server, timeout=timeout)
-            # Extract IP addresses from answer
             ips = []
             for answer in response.answer:
                 for item in answer.items:
@@ -73,13 +98,12 @@ def check_dns(dns_server, domain, timeout=5):
                 logging.debug(f"DNS success: {domain} -> {', '.join(ips)}")
                 return True, ips
             else:
-                logging.debug(f"DNS success but no A records for {domain}")
                 return False, "No A records in response"
         except Exception as e:
             logging.debug(f"DNS failure for {domain}: {e}")
             return False, f"DoH query failed: {e}"
     else:
-        # Plain DNS
+        # Plain DNS (IP address)
         resolver = dns.resolver.Resolver(configure=False)
         resolver.nameservers = [dns_server]
         resolver.timeout = timeout
@@ -94,7 +118,7 @@ def check_dns(dns_server, domain, timeout=5):
             return False, str(e)
 
 def check_tcp_connect(ip, port, timeout=5):
-    """Test TCP connection to ip:port, return True if successful."""
+    """Test TCP connection to ip:port."""
     logging.debug(f"TCP connect to {ip}:{port}")
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -107,52 +131,36 @@ def check_tcp_connect(ip, port, timeout=5):
         return False
 
 def check_http_get(ip, port, domain, timeout=5):
-    """
-    Attempt HTTP GET to ip:port with Host header = domain.
-    Returns True if status code < 400 or connection works.
-    """
+    """Attempt HTTP GET to ip:port with Host header."""
     scheme = 'https' if port == 443 else 'http'
-    url = f"{scheme}://{domain}"  # use domain for Host header, but IP for connection
     logging.debug(f"HTTP GET to {ip}:{port} for {domain}")
     try:
-        # We need to force requests to use the IP and set the Host header
         session = requests.Session()
-        # Prepare a request that connects to the IP but sends the domain in Host
-        req = requests.Request('GET', url, headers={'Host': domain})
+        req = requests.Request('GET', f"{scheme}://{domain}", headers={'Host': domain})
         prepped = session.prepare_request(req)
-        # Modify the URL to use IP
         prepped.url = f"{scheme}://{ip}:{port}"
         response = session.send(prepped, timeout=timeout, allow_redirects=False)
-        # Consider any response (even 404) as successful connection
-        logging.debug(f"HTTP GET to {ip}:{port} for {domain} returned {response.status_code}")
+        logging.debug(f"HTTP GET returned {response.status_code}")
         return True
     except Exception as e:
-        logging.debug(f"HTTP GET to {ip}:{port} for {domain} failed: {e}")
+        logging.debug(f"HTTP GET failed: {e}")
         return False
 
 def test_dns_server(dns_server, domains, test_mode='connect', ports=None, timeout=5):
-    """
-    Test a single DNS server against all domains.
-    test_mode: 'dns' (only resolution), 'connect' (TCP connect), 'http' (HTTP GET)
-    ports: list of ports to test (e.g., [80, 443])
-    Returns (dns_server, {domain: (success, details)})
-    """
+    """Test a single DNS server against all domains."""
     results = {}
     logging.info(f"Testing DNS server: {dns_server}")
     for domain in domains:
-        logging.debug(f"Testing domain {domain} with DNS {dns_server}")
         ok, info = check_dns(dns_server, domain, timeout)
         if not ok:
             results[domain] = (False, f"DNS failed: {info}")
             continue
 
-        ips = info  # list of IPs
+        ips = info
         if test_mode == 'dns':
-            # Only DNS resolution matters
             results[domain] = (True, f"Resolved IPs: {', '.join(ips)}")
             continue
 
-        # Connectivity tests
         success = False
         details = []
         for ip in ips:
@@ -168,21 +176,19 @@ def test_dns_server(dns_server, domains, test_mode='connect', ports=None, timeou
                     if http_ok:
                         success = True
                 else:
-                    # fallback to TCP connect if requests not available
                     conn_ok = check_tcp_connect(ip, port, timeout)
                     details.append(f"{ip}:{port} TCP {'OK' if conn_ok else 'FAIL'}")
                     if conn_ok:
                         success = True
         if not success:
-            # Even if no IP:port worked, we still have DNS resolution
             results[domain] = (False, f"DNS OK but no connectivity: " + "; ".join(details))
         else:
             results[domain] = (True, "; ".join(details))
     return dns_server, results
 
 def main():
-    parser = argparse.ArgumentParser(description="Check DNS servers and website connectivity (supports DoH).")
-    parser.add_argument('dns_file', help='File with DNS server IPs or DoH URLs (one per line)')
+    parser = argparse.ArgumentParser(description="Check DNS servers and website connectivity.")
+    parser.add_argument('dns_file', help='File with DNS servers (one per line: IP, DoH URL, or CIDR range)')
     parser.add_argument('domain_file', help='File with domain names (one per line)')
     parser.add_argument('-m', '--mode', choices=['dns', 'connect', 'http'], default='connect',
                         help="Test mode: 'dns' (only resolution), 'connect' (TCP connect), 'http' (HTTP GET). Default: connect")
@@ -203,12 +209,13 @@ def main():
         logging.warning("'requests' library not installed. Falling back to TCP connect mode.")
         args.mode = 'connect'
 
-    dns_servers = read_list(args.dns_file)
-    domains = read_list(args.domain_file)
-
+    # Read DNS servers (expands CIDR ranges on the fly)
+    dns_servers = list(read_dns_servers(args.dns_file))
     if not dns_servers:
         logging.error("No DNS servers provided.")
         sys.exit(1)
+
+    domains = read_list(args.domain_file)  # simple list for domains
     if not domains:
         logging.error("No domains provided.")
         sys.exit(1)
@@ -218,7 +225,7 @@ def main():
     if args.mode != 'dns':
         logging.info(f"Testing ports: {args.ports}")
 
-    # Run tests in parallel per DNS server
+    # Run tests in parallel
     results = {}
     with ThreadPoolExecutor(max_workers=args.threads) as executor:
         future_to_dns = {
@@ -237,18 +244,27 @@ def main():
             completed += 1
             logging.debug(f"Completed {completed}/{len(dns_servers)} DNS servers")
 
-    # Print matrix
+    # Print matrix with summary column
     print("\n" + "=" * 80)
     print("RESULTS (SUCCESS = DNS resolved + connectivity OK)")
     print("=" * 80)
 
+    # Prepare summary for each DNS
+    summary = {}
+    for dns in dns_servers:
+        successes = sum(1 for d in domains if results[dns][d][0])
+        summary[dns] = f"{successes}/{len(domains)}"
+
     # Determine column widths
     max_dns_len = max(len(dns) for dns in dns_servers)
     max_domain_len = max(len(dom) for dom in domains)
+    summary_len = max(len(summary[dns]) for dns in dns_servers)
     col_width = max(max_domain_len, 6) + 2
 
     # Header
-    header = f"{'DNS Server':<{max_dns_len}} | " + " | ".join(f"{dom:<{col_width}}" for dom in domains)
+    header = (f"{'DNS Server':<{max_dns_len}} | " +
+              " | ".join(f"{dom:<{col_width}}" for dom in domains) +
+              f" | {'Success':<{summary_len}}")
     print(header)
     print("-" * len(header))
 
@@ -259,7 +275,8 @@ def main():
             ok, details = results[dns][dom]
             status = "OK" if ok else "FAIL"
             row += f"{status:<{col_width}} | "
-        print(row.rstrip(' |'))
+        row += f"{summary[dns]:<{summary_len}}"
+        print(row)
 
     # Optional detailed output
     print("\n" + "=" * 80)
@@ -270,18 +287,28 @@ def main():
             ok, details = results[dns][dom]
             print(f"  {dom}: {'OK' if ok else 'FAIL'} -> {details}")
 
-    # Optional CSV output (simple success/failure)
+    # Optional CSV output
     if args.output:
         with open(args.output, 'w', newline='') as csvfile:
             writer = csv.writer(csvfile)
-            writer.writerow(['DNS Server'] + domains)
+            writer.writerow(['DNS Server'] + domains + ['Success Rate'])
             for dns in dns_servers:
                 row = [dns]
                 for dom in domains:
                     ok, _ = results[dns][dom]
                     row.append("OK" if ok else "FAIL")
+                row.append(summary[dns])
                 writer.writerow(row)
         logging.info(f"CSV saved to {args.output}")
+
+def read_list(file_path):
+    """Helper to read a simple list file (domains)."""
+    try:
+        with open(file_path, 'r') as f:
+            return [line.strip() for line in f if line.strip()]
+    except Exception as e:
+        logging.error(f"Error reading {file_path}: {e}")
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()
