@@ -2,7 +2,6 @@ import streamlit as st
 import pandas as pd
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import time
-import io
 
 # Import your existing functions (or copy them here)
 from dns_connectivity_checker import (
@@ -12,11 +11,10 @@ from dns_connectivity_checker import (
 st.set_page_config(page_title="DNS Connectivity Checker", layout="wide")
 st.title("🌐 DNS Connectivity Checker")
 
-# Sidebar for inputs
+# Sidebar inputs (same as before)
 with st.sidebar:
     st.header("Configuration")
     
-    # DNS servers input
     dns_input_method = st.radio("DNS Servers", ["Upload file", "Paste list"])
     dns_servers = []
     if dns_input_method == "Upload file":
@@ -29,7 +27,6 @@ with st.sidebar:
         if dns_text:
             dns_servers = [line.strip() for line in dns_text.splitlines() if line.strip()]
     
-    # Domains input
     domain_input_method = st.radio("Domains", ["Upload file", "Paste list"])
     domains = []
     if domain_input_method == "Upload file":
@@ -42,9 +39,7 @@ with st.sidebar:
         if domain_text:
             domains = [line.strip() for line in domain_text.splitlines() if line.strip()]
     
-    # Test parameters
-    mode = st.selectbox("Test mode", ["connect", "http", "dns"], 
-                        help="connect = TCP port check, http = HTTP GET, dns = resolution only")
+    mode = st.selectbox("Test mode", ["connect", "http", "dns"])
     if mode == "http" and not REQUESTS_AVAILABLE:
         st.warning("Requests library not installed. Falling back to TCP connect.")
         mode = "connect"
@@ -55,7 +50,7 @@ with st.sidebar:
     
     run_button = st.button("🚀 Run Tests", type="primary")
 
-# Main area for results
+# Main area
 if run_button:
     if not dns_servers or not domains:
         st.error("Please provide both DNS servers and domains.")
@@ -67,7 +62,6 @@ if run_button:
         results = {}
         start_time = time.time()
         
-        # Run tests in parallel (same as before)
         with ThreadPoolExecutor(max_workers=max_threads) as executor:
             future_to_dns = {
                 executor.submit(test_dns_server, dns, domains, mode, ports, timeout): dns
@@ -88,32 +82,30 @@ if run_button:
         elapsed = time.time() - start_time
         st.success(f"Tests completed in {elapsed:.2f} seconds")
         
-        # Build dataframe for display
+        # Build dataframe
         data = []
         for dns in dns_servers:
             row = {"DNS Server": dns}
             for domain in domains:
                 ok, details = results[dns][domain]
                 row[domain] = "✅ OK" if ok else "❌ FAIL"
-                # Store details in a separate dict for expander
             data.append(row)
         
         df = pd.DataFrame(data)
         
-        # Display matrix with conditional formatting
-        st.subheader("Results Matrix")
-        # Use st.dataframe with column config to color cells
+        # Styling function with fixed text color
         def color_status(val):
             if "✅" in val:
-                return "background-color: #c8e6c9"  # light green
+                return "background-color: #c8e6c9; color: black;"
             elif "❌" in val:
-                return "background-color: #ffcdd2"  # light red
+                return "background-color: #ffcdd2; color: black;"
             return ""
         
         styled_df = df.style.map(color_status, subset=[d for d in domains if d in df.columns])
+        st.subheader("Results Matrix")
         st.dataframe(styled_df, use_container_width=True)
         
-        # Detailed expandable view
+        # Detailed results
         st.subheader("Detailed Results")
         for dns in dns_servers:
             with st.expander(f"DNS: {dns}"):
@@ -122,7 +114,7 @@ if run_button:
                     icon = "✅" if ok else "❌"
                     st.markdown(f"**{icon} {domain}**  \n{details}")
         
-        # Export to CSV
+        # Export
         csv = df.to_csv(index=False).encode('utf-8')
         st.download_button(
             label="📥 Download Results as CSV",
