@@ -153,8 +153,15 @@ if run_button:
             successes = 0
             for domain in domains:
                 ok, details = results[dns][domain]
-                row[domain] = "✅ OK" if ok else "❌ FAIL"
-                if ok:
+                # row[domain] = "✅ OK" if ok else "❌ FAIL"
+                if ok == 0:
+                    row[domain] = '❌ FAIL'
+                elif ok == 1:
+                    row[domain] = '✅ OK'
+                elif ok == 2:
+                    row[domain] = '⚠️ MALICIOUS'
+
+                if ok == 1:
                     successes += 1
             row["Success Rate"] = f"{successes}/{len(domains)}"
             data.append(row)
@@ -168,6 +175,8 @@ if run_button:
                 return "background-color: #c8e6c9; color: black;"
             elif "❌" in str(val):
                 return "background-color: #ffcdd2; color: black;"
+            elif "⚠️" in str(val):
+                return "background-color: #edcdd2; color: black;"
             return ""
         
         # Apply styling to domain columns only
@@ -183,7 +192,13 @@ if run_button:
             with st.expander(f"DNS: {dns}"):
                 for domain in domains:
                     ok, details = results[dns][domain]
-                    icon = "✅" if ok else "❌"
+                    # icon = "✅" if ok else "❌"
+                    if ok == 0:
+                        icon = "❌"
+                    elif ok == 1:
+                        icon = "✅"
+                    if ok == 2:
+                        icon = "⚠️"
                     st.markdown(f"**{icon} {domain}**  \n{details}")
         
         # Export

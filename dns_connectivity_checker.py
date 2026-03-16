@@ -15,6 +15,7 @@ import logging
 import ipaddress
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
+from typing import List, Tuple
 
 # Optional: for HTTP GET tests
 try:
@@ -146,24 +147,39 @@ def check_http_get(ip, port, domain, timeout=5):
         logging.debug(f"HTTP GET failed: {e}")
         return False
 
-def test_dns_server(dns_server, domains, test_mode='connect', ports=None, timeout=5):
-    """Test a single DNS server against all domains."""
+def test_dns_server(dns_server, domains, test_mode='connect', ports=None, timeout=5) -> Tuple[int, dict]:
+    """
+        Test a single DNS server against all domains.
+        The Results Dict contains 2 items:
+            - Flag -> can be 0, 1, or 2
+                0 -> failed connection
+                1 -> successful connection
+                2 -> malicious connection ( the DNS returns its own ip!)
+            - Details
+    """
     results = {}
     logging.info(f"Testing DNS server: {dns_server}")
     for domain in domains:
         ok, info = check_dns(dns_server, domain, timeout)
         if not ok:
-            results[domain] = (False, f"DNS failed: {info}")
+            results[domain] = (0, f"DNS failed: {info}")
             continue
 
         ips = info
         if test_mode == 'dns':
-            results[domain] = (True, f"Resolved IPs: {', '.join(ips)}")
+            results[domain] = (1, f"Resolved IPs: {', '.join(ips)}")
             continue
 
         success = False
+        malicious = False
         details = []
         for ip in ips:
+            if ip == dns_server:
+                # ! Malicious or compromised DNS !?
+                logging.info(f"\n\n{'#'*25}MALICIOUS! -> DNS-Server({dns_server}) is the same as the resolved IP({ip}){'#'*25}\n\n")
+                malicious = True
+                details.append(f"Malicious or compromised DNS -> DNS-Server:{dns_server}, Resolved-IP:{ip}")
+                continue
             for port in ports:
                 if test_mode == 'connect':
                     conn_ok = check_tcp_connect(ip, port, timeout)
@@ -180,10 +196,12 @@ def test_dns_server(dns_server, domains, test_mode='connect', ports=None, timeou
                     details.append(f"{ip}:{port} TCP {'OK' if conn_ok else 'FAIL'}")
                     if conn_ok:
                         success = True
-        if not success:
-            results[domain] = (False, f"DNS OK but no connectivity: " + "; ".join(details))
+        if malicious:
+            results[domain] = (2, f"Malicious or compromised DNS: " + "; ".join(details))
+        elif not success:
+            results[domain] = (0, f"DNS OK but no connectivity: " + "; ".join(details))
         else:
-            results[domain] = (True, "; ".join(details))
+            results[domain] = (1, "; ".join(details))
     return dns_server, results
 
 def main():
@@ -252,7 +270,7 @@ def main():
     # Prepare summary for each DNS
     summary = {}
     for dns in dns_servers:
-        successes = sum(1 for d in domains if results[dns][d][0])
+        successes = sum(1 for d in domains if results[dns][d][0]==1)
         summary[dns] = f"{successes}/{len(domains)}"
 
     # Determine column widths
@@ -273,7 +291,14 @@ def main():
         row = f"{dns:<{max_dns_len}} | "
         for dom in domains:
             ok, details = results[dns][dom]
-            status = "OK" if ok else "FAIL"
+            # status = "OK" if ok else "FAIL"
+            if ok == 0:
+                status = 'FAIL'
+            elif ok == 1:
+                status = 'OK'
+            elif ok == 2:
+                status = "MALICIOUS"
+
             row += f"{status:<{col_width}} | "
         row += f"{summary[dns]:<{summary_len}}"
         print(row)
@@ -285,7 +310,13 @@ def main():
         print(f"\nDNS Server: {dns}")
         for dom in domains:
             ok, details = results[dns][dom]
-            print(f"  {dom}: {'OK' if ok else 'FAIL'} -> {details}")
+            # print(f"  {dom}: {'OK' if ok else 'FAIL'} -> {details}")
+            if ok == 0:
+                print(f"  {dom}: FAIL -> {details}")
+            elif ok == 1:
+                print(f"  {dom}: OK -> {details}")
+            elif ok == 2:
+                print(f"  {dom}: MALICIOUS -> {details}")
 
     # Optional CSV output
     if args.output:
@@ -296,7 +327,13 @@ def main():
                 row = [dns]
                 for dom in domains:
                     ok, _ = results[dns][dom]
-                    row.append("OK" if ok else "FAIL")
+                    # row.append("OK" if ok else "FAIL")
+                    if ok == 0:
+                        row.append("FAIL")
+                    elif ok == 1:
+                        row.append("OK")
+                    elif ok == 2:
+                        row.append("MALICIOUS")
                 row.append(summary[dns])
                 writer.writerow(row)
         logging.info(f"CSV saved to {args.output}")
