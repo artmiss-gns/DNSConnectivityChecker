@@ -1,9 +1,3 @@
-#!/usr/bin/env python3
-"""
-DNS + Website Connectivity Checker (with inline CIDR expansion)
-Supports plain DNS (IPs), DoH (URLs), and CIDR ranges directly in the DNS file.
-"""
-
 import dns.resolver
 import dns.message
 import dns.query
@@ -17,7 +11,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from typing import List, Tuple
 
-# Optional: for HTTP GET tests
 try:
     import requests
     REQUESTS_AVAILABLE = True
